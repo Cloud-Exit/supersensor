@@ -2,6 +2,7 @@
 import argparse, glob, itertools, json, os, re, shutil, subprocess, sys, threading, time
 
 PROG = "supersensor"
+__version__ = "0.1.0"
 
 # Vendors we know how to read. Everything is optional and detected at runtime, so a
 # machine with one vendor, the other, or both works with no configuration.
@@ -29,6 +30,7 @@ def parse_args():
         description="supersensor: mini-nvtop live monitor — GPU (NVIDIA nvidia-smi, "
                     "auto-detected AMD), CPU usage/power (turbostat/RAPL), and "
                     "Aquacomputer High Flow Next coolant temp + flow")
+    p.add_argument("--version", action="version", version=PROG + " " + __version__)
     p.add_argument("--interval", type=float, default=1.0, help="refresh interval in seconds (default: 1)")
     p.add_argument("--once", action="store_true", help="print a single frame and exit")
     p.add_argument("--no-color", action="store_true", help="disable ANSI colors")
@@ -134,7 +136,7 @@ def _pci_name_uncached(vendor, device, subvendor=None, subdevice=None):
         for path in _PCI_IDS_FILES:
             try:
                 with open(path, "r", errors="replace") as fh:
-                    want_v = "\t%04x  " % vendor
+                    want_v = "%04x  " % vendor
                     want_d = "\t%04x  " % device
                     in_v = in_d = False
                     for line in fh:
@@ -538,6 +540,7 @@ def read_gpus(prefer_smi=True, vendor="auto", busy=None):
 def find_gpu_sensors(explicit=None):
     """Locate the nvidia-gpu-sensors binary; None if not found."""
     cands = [explicit, os.environ.get("SUPERSENSOR_GPU_SENSORS"),
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), "nvidia-gpu-sensors"),
              shutil.which("nvidia-gpu-sensors")]
     homes = []
     if os.environ.get("SUDO_USER"):
@@ -666,20 +669,47 @@ def _save_map(gpus, mapping):
         pass                                  # read-only fs: fall back to re-deriving
 
 
+_PCI_BUS = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+
+
 def _canon_bus(bus):
-    """PCI id without the domain padding: nvidia-smi says 00000000:01:00.0, /proc says
-    0000:01:00.0."""
-    return bus.strip().lower().split(":", 1)[-1]
+    """Normalize domain padding without merging devices in different PCI domains."""
+    bus = bus.strip().lower()
+    if _PCI_BUS.fullmatch(bus):
+        domain, rest = bus.split(":", 1)
+        return "%04x:%s" % (int(domain, 16), rest)
+    return bus
+
+
+def confirmed_slots(gpus):
+    """Use the optional gpu-watch inventory only while PCI address and UUID agree."""
+    try:
+        cards = json.loads(_read_text("/etc/gpu-watch/cards.json") or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(cards, dict) or not cards:
+        return {}
+    matches = {}
+    for g in _nvidia_only(gpus):
+        bus = _canon_bus(g.get("bus") or "")
+        if not _PCI_BUS.fullmatch(bus):
+            continue
+        info = _read_text("/proc/driver/nvidia/gpus/%s/information" % bus) or ""
+        uuid = re.search(r"^GPU UUID:\s*(GPU-[\da-fA-F-]+)\s*$", info, re.M)
+        card = cards.get(uuid[1]) if uuid else None
+        if not isinstance(card, dict) or not isinstance(card.get("pci"), str):
+            continue
+        slot = card.get("slot")
+        if type(slot) is int and slot > 0 and _canon_bus(card["pci"]) == bus:
+            matches[g["index"]] = slot
+    return {i: s for i, s in matches.items() if list(matches.values()).count(s) == 1}
 
 
 def _driver_map(gpus):
     """Exact row -> nvidia-smi index map from the driver, or None.
 
-    nvidia-gpu-sensors enumerates with RM's GPU_GET_PROBED_IDS, which hands back GPUs
-    in deviceInstance order -- the same number as the /dev/nvidiaN minor -- so its Nth
-    row is the GPU with minor N. /proc/driver/nvidia/gpus/<bus>/information gives
-    bus -> minor and nvidia-smi gives index -> bus, which closes the loop with no
-    guessing and no waiting for the cards to differ in temperature.
+    For a minor-labelled table, /proc/driver/nvidia/gpus/<bus>/information gives
+    bus -> minor and nvidia-smi gives index -> bus. RM deviceInstance is independent.
 
     Returns None if /proc is not mounted (a container without it) or any GPU is
     missing, leaving the temperature-matching path to cope."""
@@ -852,8 +882,8 @@ def autolearn(binary, budget=75.0, size=16384, quiet=False, vendor="auto"):
     gpus = read_gpus(vendor=vendor)
     if not gpus:
         return
-    read_gpu_extra(binary, gpus)                 # a free pin if the machine is uneven
-    missing = _unknown(read_gpus(vendor=vendor))
+    extra = read_gpu_extra(binary, gpus) or {}
+    missing = [i for i in _unknown(read_gpus(vendor=vendor)) if i not in extra]
     if not missing:
         return
     say = (lambda m: None) if quiet else (lambda m: print(m, file=sys.stderr, flush=True))
@@ -914,12 +944,32 @@ def read_gpu_extra(binary, gpus=()):
     if not binary:
         return None
     try:
-        out = subprocess.run([binary], capture_output=True, text=True, timeout=5).stdout
+        result = subprocess.run([binary, "--mapping"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
-    rows = _parse_gpu_sensors(out)
+    rows = _parse_gpu_sensors(result.stdout)
     if not rows:
         return None
+    # A mapping comes from the same sample as the rows. Never let a cached
+    # order or temperature comparison override it, even on a partial failure.
+    lines = [line for line in result.stderr.splitlines() if line.startswith("mapping:")]
+    if lines:
+        by_bus = {}
+        for line in lines:
+            match = re.match(r"mapping: minor=(\d+) pci=(\S+) ", line)
+            if not match:
+                return {}
+            minor, bus = int(match[1]), _canon_bus(match[2])
+            if not _PCI_BUS.fullmatch(bus) or minor in by_bus.values() or bus in by_bus:
+                return {}
+            by_bus[bus] = minor
+        nv = _nvidia_only(gpus)
+        indices = {_canon_bus(g.get("bus") or ""): g["index"] for g in nv}
+        if (len(nv) != len(indices) or len(nv) != len(set(indices.values())) or
+                set(indices) != set(by_bus) or
+                set(rows) != set(by_bus.values())):
+            return {}
+        return {indices[bus]: rows[minor] for bus, minor in by_bus.items()}
     return _align(rows, list(gpus))
 
 
@@ -1236,13 +1286,18 @@ def build_frame(gpus, cpu, cooling, mem, interval, width):
     if not gpus:
         L.append(c("  no GPUs found (nvidia-smi / /sys/class/drm both empty — "
                    "driver loaded, /sys mounted?)", "red"))
+    slots = confirmed_slots(gpus)
     for g in gpus:
-        prefix = "  GPU %d  " % g["index"]          # visible prefix width (no ANSI)
-        avail = max(12, width - len(prefix) - 1)
+        slot = slots.get(g["index"])
+        prefix = "GPU %d" % g["index"]
+        if slot is not None:
+            prefix += "  PCIe slot %d" % slot
+        vendor = " [%s]" % g["vendor"] if g.get("vendor") else ""
+        avail = max(12, width - len(prefix) - len(vendor) - 5)
         name = g["name"]
         if len(name) > avail: name = name[:avail - 1] + "…"
-        label = c(bold("GPU " + str(g["index"])), "blue")
-        vtag = c(" [%s]" % g["vendor"], "grey") if g.get("vendor") else ""
+        label = c(bold(prefix), "blue")
+        vtag = c(vendor, "grey")
         L.append("  " + label + "  " + name + vtag)
 
         clk = ("%.0fMHz" % g["clock"]) if g["clock"] is not None else "n/a"
@@ -1405,7 +1460,7 @@ def main():
             extra = extra or {}
             pending = set(_unknown(gpus)) if (gpu_sensors and gpus) else set()
             for g in gpus:
-                g["sensor_learning"] = g["index"] in pending
+                g["sensor_learning"] = g["index"] in pending and g["index"] not in extra
                 ex = extra.get(g["index"])
                 if not ex:
                     continue

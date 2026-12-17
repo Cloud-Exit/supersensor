@@ -3,8 +3,10 @@
 PREFIX   ?= /usr/local
 BINDIR   ?= $(PREFIX)/bin
 
-# Prebuilt nvidia-gpu-sensors binary (GPU memory / hot-spot temps on Blackwell).
-GPU_SENSORS_SRC ?= $(HOME)/nvidia-gpu-sensors/build/nvidia-gpu-sensors
+# Release archives include the helper. Git checkouts compile the vendored source.
+GPU_SENSORS ?= auto
+GPU_SENSORS_SRC ?=
+INSTALL_ARGS = --bindir "$(DESTDIR)$(BINDIR)" --source "$(GPU_SENSORS_SRC)"
 
 # GPU stress-test (Docker) settings.
 IMAGE    ?= gpu-stress
@@ -26,20 +28,16 @@ monitor:
 # Fixture checks for the AMD / NVIDIA-sysfs readers. Builds a fake sysfs tree, so
 # an AMD card (R9700 included) is exercised even on an NVIDIA-only host.
 test:
+	python3 -m unittest test_install test_gpu_mapping
 	python3 test_amd.py
 
 # Install as the `supersensor` command in $(BINDIR).
 install:
-	sudo install -m 0755 supersensor.py $(DESTDIR)$(BINDIR)/supersensor
-	@echo "installed $(DESTDIR)$(BINDIR)/supersensor  (run: sudo supersensor)"
+	python3 install.py $(INSTALL_ARGS) --gpu-sensors "$(GPU_SENSORS)"
 
-# Optional: put the prebuilt nvidia-gpu-sensors binary on PATH so supersensor
-# finds it reliably (GPU memory temps on cards nvidia-smi can't report). Build:
-#   git clone https://github.com/philipl/nvidia-gpu-sensors && cd nvidia-gpu-sensors
-#   meson setup build && ninja -C build
+# Force the helper even on a staging host without an NVIDIA GPU.
 install-gpu-sensors:
-	sudo install -m 0755 $(GPU_SENSORS_SRC) $(DESTDIR)$(BINDIR)/nvidia-gpu-sensors
-	@echo "installed $(DESTDIR)$(BINDIR)/nvidia-gpu-sensors"
+	python3 install.py $(INSTALL_ARGS) --helper-only
 
 uninstall:
 	sudo rm -f $(DESTDIR)$(BINDIR)/supersensor

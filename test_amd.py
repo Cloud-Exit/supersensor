@@ -5,6 +5,7 @@ Builds a throwaway sysfs-shaped tree (real symlinks, as the kernel has) and poin
 module's path roots at it, so the readers are exercised on cards that are not present --
 an RX 9700 AI PRO among them -- without needing the hardware."""
 import importlib.util, glob as globmod, os, shutil, sys, tempfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -116,10 +117,15 @@ def build_tree(root):
 
 def patch(m, root, devices):
     real_glob = globmod.glob
+    m._PCI_IDS_FILES = (os.path.join(root, "pci.ids"),)
+    mk(m._PCI_IDS_FILES[0], "1002  AMD\n\t7551  Navi 48\n\t\t1da2 e490  Radeon AI PRO R9700\n")
+    m._state_dir = lambda: root
 
     def fake_glob(pat, *a, **k):
         if pat == "/sys/bus/pci/devices/*":
             return list(devices)
+        if pat == "/proc/driver/nvidia/gpus/*/information":
+            return []
         if pat == "/sys/class/hwmon/hwmon*":
             return real_glob(os.path.join(root, "hwmon", "hwmon*"))
         if pat == "/sys/class/drm/card[0-9]*":
@@ -255,7 +261,7 @@ def main():
 
             def fake_scan(cards):
                 seen.append(len(cards))
-                return {"79:00.0": 4242}
+                return {"0000:79:00.0": 4242}
 
             m._fdinfo_engine_ns = fake_scan
             amd = m.read_amd_sysfs()
@@ -332,26 +338,18 @@ def main():
         else:
             check(False, "no meminfo")
 
-        # supersensor and stress.py must agree on which index is which card, or every
-        # label in a stress log names the wrong GPU. stress.py reads the real /sys, so
-        # point supersensor back at the real /sys too.
+        # Feed both readers the same mixed host even on GPU-free build runners.
         print("stress.py index agreement:")
         try:
             stress = load_stress_reader()
-            real_temps = stress()
-            m.glob = globmod
-            real_gpus = {g["index"]: g for g in m.read_gpus()}
-            # stress.py only reports cards it can read a temperature for, so every index
-            # it emits must exist in supersensor's list; the point is that the AMD card
-            # lands on the same index in both, not that the sets are equal.
-            check(bool(real_temps) and set(real_temps) <= set(real_gpus),
-                  "stress.py indices %s are a subset of supersensor's %s"
-                  % (sorted(real_temps), sorted(real_gpus)))
-            check(all(real_gpus[i]["vendor"] == "amd" for i in real_temps),
-                  "stress.py numbers AMD exactly where supersensor does")
-            check(all(abs(real_temps[i][0] - real_gpus[i]["temp"]) < 1.5
-                      for i in real_temps if real_gpus[i]["temp"] is not None),
-                  "and reports that same card's temperature")
+            smi = "0, N/A, N/A\n1, 61, N/A\n2, 44, N/A\n"
+            with mock.patch.dict(stress.__globals__, {"glob": m.glob}), \
+                    mock.patch("subprocess.run", return_value=mock.Mock(stdout=smi)):
+                temps = stress()
+            check(sorted(temps) == [g["index"] for g in allg], "same indices for all devices")
+            r9 = next(g for g in allg if g["bus"] == "0000:03:00.0")
+            check(temps[r9["index"]] == (r9["temp"], r9["mem_temp"]),
+                  "same R9700 core and memory readings at the same index")
         except Exception as err:
             check(False, "stress.py reader raised: %r" % err)
 

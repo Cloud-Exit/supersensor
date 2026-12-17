@@ -29,7 +29,7 @@ and power, the CPU shows aggregate + per-core usage, and the loop shows coolant 
 
 ## Requirements
 
-- **Python 3.6+** — standard library only, nothing to `pip install`.
+- **Python 3.7+** and Linux with GNU coreutils. The monitor uses the Python standard library.
 - Everything below is **optional**; supersensor uses whatever is available:
 
 | Source | Provides | Needs | If unavailable |
@@ -45,15 +45,50 @@ and power, the CPU shows aggregate + per-core usage, and the loop shows coolant 
 | hwmon (`/sys/class/hwmon`) | CPU package temp | `lm-sensors`/kernel | temp shows `n/a` |
 | Aquacomputer `highflownext` | coolant temp + flow | `aquacomputer` kernel module | Coolant section is hidden |
 
-## Install
+## Install on Linux
+
+The [latest Linux release](https://github.com/Cloud-Exit/supersensor/releases/latest)
+includes static x86-64 and ARM64 builds of the patched NVIDIA helper. Download the
+release archive and its checksum on the machine you want to monitor.
 
 ```sh
-make install                 # -> /usr/local/bin/supersensor
-make install-gpu-sensors     # optional: nvidia-gpu-sensors -> /usr/local/bin (see below)
+(set -e
+ cd "$(mktemp -d)"
+ base=https://github.com/Cloud-Exit/supersensor/releases/latest/download
+ curl -fLO "$base/supersensor-linux.tar.gz"
+ curl -fLO "$base/SHA256SUMS"
+ sha256sum -c SHA256SUMS
+ tar -xzf supersensor-linux.tar.gz
+ python3 supersensor/install.py
+)
+sudo supersensor --once --no-autolearn
 ```
 
-Override the location with `PREFIX=` or `BINDIR=` (e.g. `make install PREFIX=$HOME/.local`).
-`make uninstall` removes it. Installing copies the script, so re-run `make install` after edits.
+The installer checks NVIDIA driver information and PCI display controllers.
+An NVIDIA GPU selects the helper for the host CPU, including on mixed AMD/NVIDIA
+systems. An AMD-only or CPU-only machine gets the monitor alone. The installer
+verifies the selected helper and installs it beside `supersensor` in `/usr/local/bin`.
+Replacing a different helper keeps a numbered backup. No downloads or compilation
+are needed after extracting the archive.
+
+Use `--bindir "$HOME/.local/bin"` for a user install, `--gpu-sensors no` to skip
+the helper, or `--gpu-sensors yes` when staging for an NVIDIA machine. If the
+CPU architecture is unsupported, use `--source /path/to/nvidia-gpu-sensors`
+with your own build or skip the helper.
+
+### From a source checkout
+
+Git checkouts and GitHub's automatic source archives include the patched C source.
+Installing on an NVIDIA machine from source requires a C11 compiler.
+
+```sh
+make install                     # auto-detect GPUs
+make install GPU_SENSORS=no      # monitor only
+make install-gpu-sensors         # force a helper-only installation
+```
+
+`PREFIX`, `BINDIR`, `DESTDIR` and `GPU_SENSORS_SRC` are supported.
+`make uninstall` removes the monitor and leaves the shared helper in place.
 
 ## Usage
 
@@ -72,10 +107,9 @@ directly with `python3 supersensor.py`.
 
 ### Why sudo?
 
-CPU package power (turbostat reads MSRs; RAPL's `energy_uj` is root-only since CVE-2020-8694) and
-GPU memory/hot-spot temps (`nvidia-gpu-sensors` reads the card's BAR0) both require root. Run
-`sudo supersensor` for the full picture; everything else — GPU stats (NVIDIA *and* AMD), CPU usage,
-coolant — works unprivileged. AMD sensors come from sysfs and need no privileges at all.
+CPU package power and NVIDIA hot-spot temperature can require elevated access.
+The bundled helper reads NVIDIA thermal registers through the driver's ioctl
+interface. AMD sensors come from sysfs and need no privileges.
 
 ## AMD GPUs
 
@@ -130,39 +164,27 @@ passthrough does not appear as a phantom all-`n/a` GPU.
 ## NVIDIA GPU memory & hot-spot temps (nvidia-gpu-sensors)
 
 `nvidia-smi` reports `temperature.memory` as `N/A` on many cards (e.g. RTX PRO 6000 Blackwell).
-[`nvidia-gpu-sensors`](https://github.com/philipl/nvidia-gpu-sensors) reads it straight off the die:
+The [bundled helper](third_party/nvidia-gpu-sensors/) reads GPU memory temperature
+via NVIDIA's driver and hot spot on supported Blackwell GPUs. Check the detected
+devices with `sudo nvidia-gpu-sensors --mapping` and available sensors with
+`sudo nvidia-gpu-sensors --sensors`.
 
-```sh
-sudo apt install -y git build-essential meson ninja-build
-git clone https://github.com/philipl/nvidia-gpu-sensors && cd nvidia-gpu-sensors
-meson setup build && ninja -C build
-```
+The `--gpu-sensors` option and `$SUPERSENSOR_GPU_SENSORS` take priority.
+SuperSensor then checks for a helper next to its own executable before
+searching `$PATH` and the local build directories.
 
-supersensor auto-detects the binary via `$PATH`, `$SUPERSENSOR_GPU_SENSORS`,
-`~/nvidia-gpu-sensors/build/`, and `/usr/local/bin`. Run `make install-gpu-sensors` (from the repo
-root, with the build present) to copy it onto `$PATH` for good.
+**Memory and hot spot** use the helper's `--mapping` output from the same
+sample. SuperSensor joins Linux minor labels to full PCI addresses, then to
+the NVIDIA display indices. RM device instances and Linux minors can differ.
+Incomplete or conflicting mappings leave the extra readings unavailable.
 
-If **hot spot** shows `n/a` with a note about `mmap of BAR0`, your kernel has
-`CONFIG_IO_STRICT_DEVMEM=y`; boot with `iomem=relaxed` on the kernel command line to enable it.
-(Core and memory temps do not need this.)
+**Physical PCIe slots** appear in the GPU heading when the optional
+`/etc/gpu-watch/cards.json` inventory maps the current driver UUID to a
+matching `pci` address and a unique positive integer `slot`. A moved or
+unconfirmed card has no slot label. Slot numbers come from the inventory.
 
-**Build an up-to-date `nvidia-gpu-sensors`.** Builds before the
-`Core Temp | Hot Spot | Mem Temp` column order print a header that disagrees with the data they
-emit, transposing memory and hot spot. supersensor detects that (hot spot can never read below
-core temp) and corrects it, but a current build avoids the guesswork.
-
-**Memory and hot spot are matched to GPUs via the driver.** `nvidia-gpu-sensors` enumerates
-GPUs with RM's `GPU_GET_PROBED_IDS` and prints no PCI bus id, so its row numbers are not
-nvidia-smi's indices -- on a 4x RTX PRO 6000 host here its row 2 is nvidia-smi's GPU 1. Joining
-them by index shows one card's memory temperature against another.
-
-RM returns GPUs in `deviceInstance` order, which is the `/dev/nvidiaN` minor, so the Nth row is
-the GPU with minor N. `/proc/driver/nvidia/gpus/<bus>/information` gives bus -> minor and
-nvidia-smi gives index -> bus, which pins every row exactly, immediately, with the cards in use
-and at whatever temperature they happen to be. A core temperature that flatly disagrees is taken
-as the assumption having broken, and the fallback below takes over.
-
-Without `/proc/driver/nvidia` -- a container that does not mount it -- supersensor falls back to
+For legacy helpers without mapping output, SuperSensor tries the NVIDIA
+procfs device minors. If that fails, the legacy code falls back to
 matching rows by core temperature, which only distinguishes a card while it sits at a temperature
 no other card shares. Each sample then pins whichever cards it can, the result accumulates in
 `~/.cache/supersensor/rowmap.json` keyed by the set of PCI bus ids present, and the last row
@@ -214,3 +236,11 @@ Run it in one terminal and `sudo supersensor` in another to watch the loop heat 
 
 `python3 test_amd.py` builds a throwaway sysfs tree — including a Radeon AI PRO R9700 — and checks
 that each sensor lands in the right field, so the AMD path is exercised without an AMD card.
+
+## Building a Linux release
+
+Run `make test` and `bash scripts/build-linux.sh` on native x86-64 and ARM64
+Ubuntu hosts with `musl-tools`. Combine their `native/` outputs and run
+`bash scripts/package-linux.sh` on x86-64. The release workflow runs these
+steps when `VERSION` changes on main. Keep the script's `__version__`, release
+notes and `VERSION` in sync.
