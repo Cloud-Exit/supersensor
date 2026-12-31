@@ -17,7 +17,7 @@ ARGS     ?=
 .PHONY: monitor install install-gpu-sensors uninstall test \
         build run monitor-docker clean
 
-# ===== supersensor (primary): live GPU + CPU + coolant monitor =============
+# ===== supersensor (primary): live GPU + CPU + DIMM + coolant monitor ======
 # Runs on the HOST (pure stdlib, no container). Every source degrades to n/a if
 # unsupported. GPU cards from NVIDIA and AMD are autodetected. sudo unlocks CPU
 # package power (turbostat/RAPL) and NVIDIA memory temps (nvidia-gpu-sensors);
@@ -25,10 +25,9 @@ ARGS     ?=
 monitor:
 	sudo python3 supersensor.py $(ARGS)
 
-# Fixture checks for the AMD / NVIDIA-sysfs readers. Builds a fake sysfs tree, so
-# an AMD card (R9700 included) is exercised even on an NVIDIA-only host.
+# Sensor fixtures exercise GPU and DIMM discovery without hardware or root.
 test:
-	python3 -m unittest test_install test_gpu_mapping
+	python3 -m unittest test_install test_gpu_mapping test_dimms
 	python3 test_amd.py
 
 # Install as the `supersensor` command in $(BINDIR).

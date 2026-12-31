@@ -1,7 +1,7 @@
 # supersensor
 
 A mini-[nvtop](https://github.com/Syllo/nvtop)-style **live terminal monitor** that puts your
-GPUs, CPU, and liquid-cooling loop on one screen — including sensors the usual tools can't reach
+GPUs, CPU, DIMMs, and liquid-cooling loop on one screen — including sensors the usual tools can't reach
 (GPU **memory** temps on Blackwell, CPU **package power**, coolant **temp + flow**).
 
 It's a single dependency-free Python script (stdlib only) and **degrades gracefully**: every data
@@ -24,6 +24,7 @@ and power, the CPU shows aggregate + per-core usage, and the loop shows coolant 
   and a **per-core usage grid** (index · bar · %).
 - **Memory** — system RAM used/total, a usage bar, and swap. "Used" is `total - MemAvailable`,
   so reclaimable page cache is not counted as used (this is what `free`'s used column reports).
+- **DDR5 DIMMs** — live temperature per module, the hottest slot and the number of valid readings.
 - **Coolant** — water temperature and flow rate (L/h), if a supported loop sensor is present.
 - **Total power** — sum of GPU board power + CPU package power.
 
@@ -42,6 +43,7 @@ and power, the CPU shows aggregate + per-core usage, and the loop shows coolant 
 | RAPL (`/sys/class/powercap`) | CPU package power | powercap + root | power shows `n/a` |
 | `/proc/stat` | CPU usage (aggregate + per-core) | Linux | usage shows `n/a` |
 | `/proc/meminfo` | system RAM used/total + swap | Linux | Memory section is hidden |
+| Linux `spd5118` hwmon | DDR5 DIMM temperatures | [bound temperature sensors](#ddr5-dimm-temperatures) | DIMMs section is hidden |
 | hwmon (`/sys/class/hwmon`) | CPU package temp | `lm-sensors`/kernel | temp shows `n/a` |
 | Aquacomputer `highflownext` | coolant temp + flow | `aquacomputer` kernel module | Coolant section is hidden |
 
@@ -110,6 +112,42 @@ directly with `python3 supersensor.py`.
 CPU package power and NVIDIA hot-spot temperature can require elevated access.
 The bundled helper reads NVIDIA thermal registers through the driver's ioctl
 interface. AMD sensors come from sysfs and need no privileges.
+
+## DDR5 DIMM temperatures
+
+Run `supersensor` for live readings or `supersensor --once` for one sample. Any board with
+DDR5 hubs already bound to the Linux `spd5118` driver can report temperatures. Monitoring
+reads sysfs without root. It never loads DIMM drivers, probes I2C addresses or reads module
+serial numbers, even under `sudo`.
+
+```text
+  DIMMs  8/8   hottest 59.25°C  C1
+    A1 52.50°C  B1 58.25°C  C1 59.25°C  D1 50.50°C
+    E1 48.00°C  F1 50.25°C  G1 49.50°C  H1 44.00°C
+```
+
+SuperSensor uses Linux bus-address IDs such as `2-0050` wherever it cannot confirm a slot.
+Disabled, unreadable or suspect sensors show `n/a` and do not contribute to the peak.
+The count compares valid readings with the known module or slot count when available.
+
+### Optional WRX90 setup
+
+If sensors or slot names are missing after a reboot, run `sudo supersensor --enable-dimms`
+once. This command loads `spd5118` if needed, prints a sample and exits. It supports two boards.
+
+- **ASUS Pro WS WRX90E-SAGE SE** uses `dmidecode` and the DDR5 SPD EEPROM to match unique
+  module serials. The file `/run/wrx90-dimms.json` is compatible with `wrx90-dimms.py`.
+  It stores the boot ID, sensor IDs, slot labels and module count. Serial numbers stay
+  in memory. A changed boot ID or sensor set invalidates the labels.
+- **Gigabyte WRX90 AI TOP with BIOS F4a** uses the verified ACPI controller paths and UIDs
+  for slots A1–H1. Setup registers missing sensors on those routes and stops if an existing
+  client is unbound or belongs to another driver.
+
+If the ASUS board still has missing sensors, `sudo supersensor --enable-dimms --probe-dimms`
+also checks unregistered addresses `0x50`–`0x53` on AMD DesignWare controller UIDs 1 and 2.
+This optional step uses `i2c-dev` and registers only hubs that report the SPD5118 identity
+and temperature capability. Both boards check two readings from each newly registered
+sensor and remove that registration if validation fails.
 
 ## AMD GPUs
 
@@ -231,6 +269,7 @@ Run it in one terminal and `sudo supersensor` in another to watch the loop heat 
 | `supersensor.py` | **the monitor** (primary) — single-file, stdlib only |
 | `stress.py` | GPU stress test (secondary) |
 | `test_amd.py` | fixture tests for the AMD / NVIDIA-sysfs readers (no hardware needed) |
+| `test_dimms.py` | tests for DDR5 readings, WRX90 slot mapping and setup with simulated hardware |
 | `Makefile` | `install` / `monitor` (supersensor) and `build` / `run` (stress test) |
 | `Dockerfile` | image for the stress test |
 

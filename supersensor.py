@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import argparse, glob, itertools, json, os, re, shutil, subprocess, sys, threading, time
+from collections import Counter
+from math import ceil
+from pathlib import Path
 
 PROG = "supersensor"
 __version__ = "0.1.0"
@@ -26,9 +29,9 @@ def bold(text):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        prog=PROG,
+        prog=PROG, allow_abbrev=False,
         description="supersensor: mini-nvtop live monitor — GPU (NVIDIA nvidia-smi, "
-                    "auto-detected AMD), CPU usage/power (turbostat/RAPL), and "
+                    "auto-detected AMD), CPU usage/power (turbostat/RAPL), DDR5 DIMM temps, and "
                     "Aquacomputer High Flow Next coolant temp + flow")
     p.add_argument("--version", action="version", version=PROG + " " + __version__)
     p.add_argument("--interval", type=float, default=1.0, help="refresh interval in seconds (default: 1)")
@@ -42,7 +45,15 @@ def parse_args():
                         "belongs to which GPU (those columns stay blank until it runs)")
     p.add_argument("--vendor", choices=("auto", "nvidia", "amd"), default="auto",
                    help="limit GPU collection to one vendor (default: auto-detect both)")
-    return p.parse_args()
+    p.add_argument("--enable-dimms", action="store_true",
+                   help="set up WRX90 DIMM sensors for this boot, show readings and exit (root)")
+    p.add_argument("--probe-dimms", action="store_true",
+                   help="with --enable-dimms on ASUS only, check unregistered hubs on "
+                        "AMD I2C controller UIDs 1 and 2 at 0x50-0x53")
+    args = p.parse_args()
+    if args.probe_dimms and not args.enable_dimms:
+        p.error("--probe-dimms requires --enable-dimms")
+    return args
 
 
 # ---- PCI discovery --------------------------------------------------------
@@ -981,12 +992,11 @@ def read_cpu_temp():
     guide, and it is a weak one: on an APU the CPU and GPU share a die, so falling back
     to "any hwmon that is not a GPU" would pick up a disk, network card or the Asus EC
     and report it as the CPU temperature. Preference therefore runs CPU driver ->
-    CPU-ish channel label -> any non-GPU sensor."""
+    CPU-ish channel label -> any non-GPU, non-DIMM sensor."""
     preferred, fallback, any_valid = [], [], []
     for hw in glob.glob("/sys/class/hwmon/hwmon*"):
-        try:
-            name = open(os.path.join(hw, "name")).read().strip()
-        except OSError:
+        name = _read_text(os.path.join(hw, "name"))
+        if not name or name == "spd5118":
             continue
         is_cpu = name in ("k10temp", "coretemp", "zenpower", "cpu_thermal", "cpu-thermal")
         is_gpu = name in ("amdgpu", "radeon", "nouveau", "nvidia")
@@ -1051,6 +1061,316 @@ def read_meminfo():
         mem["swap_total"] = vals["SwapTotal"]
         mem["swap_used"] = max(0.0, vals["SwapTotal"] - (vals.get("SwapFree") or 0.0))
     return mem
+
+
+# ---- DDR5 DIMM temperatures (Linux SPD5118 hubs) -------------------------
+_SYS = Path("/sys")
+_DIMM_MAP = Path("/run/wrx90-dimms.json")
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+
+
+def _wrx90_board():
+    dmi = _SYS / "class/dmi/id"
+    vendor = _read_text(dmi / "board_vendor") or ""
+    model = _read_text(dmi / "board_name") or ""
+    if (vendor.upper() in ("ASUSTEK COMPUTER INC.", "ASUS")
+            and model.upper() == "PRO WS WRX90E-SAGE SE"):
+        return "asus"
+    if (vendor == "Gigabyte Technology Co., Ltd." and model == "WRX90 AI TOP"
+            and _read_text(dmi / "bios_version") == "F4a"):
+        return "gigabyte"
+    return None
+
+
+def _dimm_adapters():
+    for port in (_SYS / "bus/platform/devices").glob("AMDI0010:*"):
+        try:
+            if (port / "driver").resolve(strict=True).name != "i2c_designware":
+                continue
+        except (OSError, RuntimeError):
+            continue
+        node = port / "firmware_node"
+        uid = _read_text(node / "uid")
+        if uid in ("1", "2"):
+            for bus in port.glob("i2c-*"):
+                if re.fullmatch(r"i2c-\d+", bus.name):
+                    yield uid, _read_text(node / "path"), bus
+
+
+def _gigabyte_slots():
+    """Verified F4a routes. Linux bus numbers and hwmon indices can change at boot."""
+    adapters = list(_dimm_adapters())
+    slots = {}
+    for path, uid, letters in ((r"\_SB_.I2CC", "2", "ABCD"), (r"\_SB_.I2CB", "1", "EFGH")):
+        buses = [bus for u, p, bus in adapters if (u, p) == (uid, path)]
+        if len(buses) != 1:
+            return {}
+        bus = buses[0]
+        for address, letter in enumerate(letters, 0x50):
+            slots[bus / f"{bus.name[4:]}-{address:04x}"] = letter + "1"
+    return slots if len({dev.name for dev in slots}) == 8 else {}
+
+
+def _asus_slots(clients):
+    """Accept wrx90-dimms.py's serial-matched labels only for this boot and client set."""
+    boot = _read_text(_BOOT_ID)
+    try:
+        key, labels, count = json.loads(_read_text(_DIMM_MAP) or "null")
+    except (ValueError, TypeError, RecursionError):
+        return {}, 0
+    if (boot and key == [boot, sorted(clients)] and isinstance(labels, dict)
+            and type(count) is int and len(labels) <= count <= 8
+            and labels.keys() <= clients.keys()
+            and all(isinstance(s, str) and re.fullmatch("[A-H]1", s) for s in labels.values())
+            and len(set(labels.values())) == len(labels)):
+        return labels, count
+    return {}, 0
+
+
+def _spd5118(dev):
+    try:
+        return (dev / "driver").resolve(strict=True).name == "spd5118"
+    except (OSError, RuntimeError):
+        return False
+
+
+def _dimm_clients():
+    """Only bound hubs with a temperature input, including temporarily disabled ones."""
+    return {dev.name: dev for dev in (_SYS / "bus/i2c/devices").glob("*-005[0-7]")
+            if re.fullmatch(r"\d+-005[0-7]", dev.name) and _spd5118(dev)
+            and any(dev.glob("hwmon/hwmon*/temp1_input"))}
+
+
+def _dimm_temp(dev):
+    if dev is None:
+        return None
+    try:
+        sensor, = dev.glob("hwmon/hwmon*/temp1_input")
+        enabled = sensor.parent / "temp1_enable"
+        if enabled.exists() and _read_text(enabled) != "1":
+            return None
+    except (OSError, ValueError):  # missing or ambiguous input
+        return None
+    value = _read_int(sensor)
+    # Quarter-degree steps. All-zero and all-one register pairs decode to 0 and -0.25 C.
+    if value in (None, 0, -250) or not -40000 <= value <= 125000 or value % 250:
+        return None
+    return value / 1000.0
+
+
+def read_dimm_temps():
+    """Return ({slot or Linux client ID: degrees C or None}, expected count if known).
+
+    Monitoring uses existing driver bindings only. Never infer slot order from bus order.
+    """
+    clients = _dimm_clients()
+    if not clients:
+        return {}, 0
+    labels, expected = {}, 0
+    board = _wrx90_board()
+    if board == "asus":
+        labels, expected = _asus_slots(clients)
+    elif board == "gigabyte":
+        labels = {dev.name: slot for dev, slot in _gigabyte_slots().items()}
+        expected = len(labels)
+    temps = {}
+    for name in sorted(labels, key=labels.get):
+        temps[labels[name]] = _dimm_temp(clients.get(name))
+    for name in sorted(clients.keys() - labels.keys()):
+        temps[name] = _dimm_temp(clients[name])
+    return temps, expected
+
+
+# ---- Explicit WRX90 setup only (never called by the monitoring loop) ------
+def _memory_slots(report):
+    """Return populated ASUS channels and their serials, including missing IDs."""
+    result = {}
+    for block in report.split("\n\n"):
+        if "Memory Device" not in block.splitlines():
+            continue
+        fields = dict(re.findall(r"^[ \t]*([^:\n]+): (.*)$", block, re.M))
+        if not re.fullmatch(r"[1-9]\d* [KMGT]B", fields.get("Size", "")):
+            continue
+        bank = fields.get("Bank Locator", "").upper()
+        loc = fields.get("Locator", "").upper()
+        match = (re.fullmatch(r"(?:P0 )?CHANNEL ([A-H])", bank)
+                 or re.fullmatch(r"(?:DIMM[ _-]*)?([A-H])1", loc))
+        if not match or match[1] + "1" in result:
+            return {}
+        sn = re.sub("^0X", "", fields.get("Serial Number", "").upper())
+        result[match[1] + "1"] = (sn if re.fullmatch("[0-9A-F]{8}", sn)
+                                  and sn not in ("00000000", "FFFFFFFF") else None)
+    return result
+
+
+def _installed_dimms():
+    try:
+        report = subprocess.check_output(
+            ["/usr/sbin/dmidecode", "-t", "17"], text=True, errors="replace",
+            env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"}, timeout=10)
+        return _memory_slots(report)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"SMBIOS inventory unavailable ({error})", file=sys.stderr)
+        return {}
+
+
+def _match_dimm_slots(devices, modules):
+    # A serial must be unique on both sides. Never infer a slot from bus order.
+    counts = Counter(modules.values())
+    lookup = {sn: label for label, sn in modules.items() if sn and counts[sn] == 1}
+    found = {}
+    if not lookup:
+        return found
+    for dev in devices:
+        try:
+            # DDR5 SPD bytes 517..520 only. The hwmon read returns to page 0.
+            with (dev / "eeprom").open("rb", buffering=0) as f:
+                try:
+                    serial = os.pread(f.fileno(), 4, 517).hex().upper()
+                finally:
+                    if _dimm_temp(dev) is None:
+                        raise ValueError("invalid temperature")
+            if serial in lookup:
+                found[dev.name] = lookup[serial]
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Cannot label {dev.name} ({error})", file=sys.stderr)
+    counts = Counter(found.values())
+    return {name: label for name, label in found.items() if counts[label] == 1}
+
+
+def _save_dimm_map(clients, modules):
+    """Write wrx90-dimms.py's boot-local format, without any module serials."""
+    import tempfile
+
+    boot = _read_text(_BOOT_ID)
+    if not boot or not modules:
+        print("No boot ID or SMBIOS inventory. Skipping slot mapping.", file=sys.stderr)
+        return
+    labels = _match_dimm_slots(clients.values(), modules)
+    with tempfile.TemporaryDirectory(dir=_DIMM_MAP.parent) as tmp:
+        path = Path(tmp) / _DIMM_MAP.name
+        path.write_text(json.dumps([[boot, sorted(clients)], labels, len(modules)]))
+        path.chmod(0o644)
+        path.replace(_DIMM_MAP)
+    print(f"Matched {len(labels)} of {len(clients)} sensors to ASUS slots.")
+
+
+def _register_dimm(dev):
+    """Leave existing clients alone. Undo our own registration on failed validation."""
+    if dev.exists():
+        return
+    bus = dev.parent
+    address = int(dev.name.split("-")[1], 16)
+    (bus / "new_device").write_text(f"spd5118 {address:#04x}\n")
+    try:
+        if not _spd5118(dev):
+            raise RuntimeError(f"No SPD5118 driver bound to {dev.name}.")
+        first = _dimm_temp(dev)
+        time.sleep(0.5)
+        second = _dimm_temp(dev)
+        if first is None or second is None or abs(first - second) > 3:
+            raise RuntimeError(f"Invalid or inconsistent readings from {dev.name}.")
+    except (OSError, RuntimeError, ValueError, KeyboardInterrupt):
+        if _read_text(dev / "name") == "spd5118":
+            (bus / "delete_device").write_text(f"{address:#04x}\n")
+        raise
+    print(f"Enabled DIMM sensor {dev.name}", flush=True)
+
+
+def _hub_identity(fd, address):
+    """Linux i2c-dev SMBus reads only. Never force a busy address or set a page."""
+    import ctypes as c
+    import errno
+    import fcntl
+
+    class SMBus(c.Structure):
+        _fields_ = [("direction", c.c_uint8), ("command", c.c_uint8),
+                    ("size", c.c_uint32), ("data", c.c_void_p)]
+
+    def read(reg, width):
+        data = c.create_string_buffer(34)  # union i2c_smbus_data
+        op = SMBus(1, reg, 3 if width == 2 else 2, c.addressof(data))
+        fcntl.ioctl(fd, 0x0720, op)  # I2C_SMBUS, READ, word or byte data
+        return data.raw[:width]
+
+    try:
+        fcntl.ioctl(fd, 0x0703, address)  # I2C_SLAVE, never I2C_SLAVE_FORCE
+        identity = read(0, 2)
+    except OSError as error:
+        if error.errno in (errno.ENXIO, errno.EREMOTEIO, errno.EBUSY):
+            return False
+        raise
+    if identity == b"\0\0":
+        print(f"{address:#04x} returned a zero ID. Leaving the page selector alone.", file=sys.stderr)
+    return identity == b"\x51\x18" and bool(read(5, 1)[0] & 2) and read(0, 2) == identity
+
+
+def _probe_asus(expected):
+    """Only inspect unregistered addresses on the two candidate AMD controllers."""
+    if expected and len(_dimm_clients()) >= expected:
+        return
+    buses = {}
+    for uid, _, bus in _dimm_adapters():
+        if uid in buses:
+            raise RuntimeError(f"Ambiguous AMD controller UID {uid}.")
+        buses[uid] = bus
+    if not buses:
+        raise RuntimeError("No candidate AMD DesignWare adapters.")
+    temporary = not (_SYS / "module/i2c_dev").exists()
+    if temporary:
+        subprocess.run(["/usr/sbin/modprobe", "i2c-dev"], check=True)
+    try:
+        for bus in buses.values():
+            number = int(bus.name[4:])
+            with open("/dev/" + bus.name, "rb", buffering=0) as handle:
+                fd = handle.fileno()
+                if os.fstat(fd).st_rdev != os.makedev(89, number):
+                    raise RuntimeError(f"Unexpected device for {bus.name}.")
+                for address in range(0x50, 0x54):
+                    dev = bus / f"{number}-{address:04x}"
+                    if dev.exists():
+                        continue
+                    if _hub_identity(fd, address):
+                        _register_dimm(dev)
+                        if expected and len(_dimm_clients()) >= expected:
+                            return
+    finally:
+        if temporary:
+            subprocess.run(["/usr/sbin/modprobe", "-r", "i2c-dev"], check=False)
+
+
+def setup_dimms(probe=False):
+    board = _wrx90_board()
+    if not board:
+        raise RuntimeError("DIMM setup requires an ASUS Pro WS WRX90E-SAGE SE "
+                           "or Gigabyte WRX90 AI TOP with BIOS F4a.")
+    if probe and board != "asus":
+        raise RuntimeError("--probe-dimms is only available on the ASUS board.")
+    if os.geteuid() != 0:
+        raise RuntimeError("--enable-dimms requires root.")
+    if board == "gigabyte":
+        slots = _gigabyte_slots()
+        if not slots:
+            raise RuntimeError("Cannot identify unique WRX90 AI TOP adapters.")
+        for dev in slots:
+            if dev.exists() and not _spd5118(dev):
+                raise RuntimeError(f"{dev.name} already in use or unbound.")
+    if not (_SYS / "bus/i2c/drivers/spd5118").is_dir():
+        subprocess.run(["/usr/sbin/modprobe", "spd5118"], check=True)
+    if board == "gigabyte":
+        for dev in slots:
+            _register_dimm(dev)
+    else:
+        modules = _installed_dimms()
+        if probe:
+            _probe_asus(len(modules))
+        clients = _dimm_clients()
+        if not clients:
+            hint = "" if probe else " For optional discovery add --probe-dimms."
+            raise RuntimeError("No bound SPD5118 sensors." + hint)
+        _save_dimm_map(clients, modules)
+        if not probe and len(clients) < len(modules):
+            print("Some hubs are missing. For optional discovery add --probe-dimms.", file=sys.stderr)
 
 
 # ---- Aquacomputer High Flow Next (sysfs hwmon) ---------------------------
@@ -1274,8 +1594,44 @@ def core_grid(cores, width):
     return ["    " + "  ".join(cells[i:i + per_row]) for i in range(0, len(cells), per_row)]
 
 
+def dimm_lines(temps, expected, width):
+    """Keep quarter degrees visible and wrap whole cells, independent of ANSI colors."""
+    if not temps:
+        return []
+    valid = [v for v in temps.values() if v is not None]
+    total = max(expected, len(temps))
+    count = f"{len(valid)}/{total}"
+    if not expected and len(valid) == total:
+        count = "1 sensor" if total == 1 else f"{total} sensors"
+    lines = [f"  {c(bold('DIMMs'), 'blue')}  {count}"]
+    if valid:
+        peak = max(valid)
+        hottest = ", ".join(label for label, v in temps.items() if v == peak)
+        value = f"{peak:.2f}°C"
+        summary = "hottest " + c(value, temp_color(peak))
+        used = len(f"  DIMMs  {count}   hottest {value}")
+        if used > width:
+            lines.append("    " + summary)
+            used = len(f"    hottest {value}")
+        else:
+            lines[0] += "   " + summary
+        if used + 2 + len(hottest) <= width:
+            lines[-1] += "  " + hottest
+
+    label_width = max(map(len, temps))
+    values = {k: "n/a" if v is None else f"{v:.2f}°C" for k, v in temps.items()}
+    size = max(7, max(map(len, values.values())))
+    capacity = max(1, (width - 2) // (label_width + size + 3))
+    rows = ceil(len(temps) / capacity)
+    per_row = ceil(len(temps) / rows)
+    cells = [f"{k:>{label_width}} " + c(values[k].rjust(size), temp_color(v)) for k, v in temps.items()]
+    for i in range(0, len(cells), per_row):
+        lines.append("    " + "  ".join(cells[i:i + per_row]))
+    return lines
+
+
 # ---- frame ----------------------------------------------------------------
-def build_frame(gpus, cpu, cooling, mem, interval, width):
+def build_frame(gpus, cpu, cooling, mem, interval, width, dimms=None):
     L = []
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     ncpu = len(cpu["cores"])
@@ -1395,6 +1751,10 @@ def build_frame(gpus, cpu, cooling, mem, interval, width):
                        % (mused / 2**30, mtot / 2**30, mem["available"] / 2**30), "grey"))
     L.append("")
 
+    if dimms and dimms[0]:
+        L.extend(dimm_lines(*dimms, width))
+        L.append("")
+
     # total power: sum of GPU board power + CPU package power
     gpu_pw = [g["power"] for g in gpus if g["power"] is not None]
     if gpu_pw or cpu_power is not None:
@@ -1423,6 +1783,17 @@ def main():
     tty = sys.stdout.isatty()
     COLOR = tty and not args.no_color
     once = args.once or not tty
+
+    if args.enable_dimms:
+        try:
+            setup_dimms(args.probe_dimms)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            sys.exit(f"{PROG}: {error}")
+        temps, expected = read_dimm_temps()
+        print("\n".join(dimm_lines(temps, expected, shutil.get_terminal_size().columns)))
+        if not temps or None in temps.values() or len(temps) < expected:
+            sys.exit(f"{PROG}: incomplete DIMM readings")
+        return
 
     meter = CpuMeter()
     rapl = RaplMeter()
@@ -1480,7 +1851,7 @@ def main():
                    "power": pkg_w, "cores_power": cor_w, "mhz": mhz}
             cooling = {"water": water, "flow": flow}
             mem = read_meminfo()
-            frame = build_frame(gpus, cpu, cooling, mem, args.interval, width)
+            frame = build_frame(gpus, cpu, cooling, mem, args.interval, width, read_dimm_temps())
             if once:
                 print("\n".join(frame))
                 break

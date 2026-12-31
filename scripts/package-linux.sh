@@ -7,7 +7,7 @@ trap 'rm -rf "$stage"' EXIT
 pkg="$stage/supersensor"
 mkdir -p "$pkg/bin" dist
 cp -r README.md VERSION Makefile install.py supersensor.py stress.py Dockerfile \
-    test_amd.py test_install.py test_gpu_mapping.py supersensor.gif third_party "$pkg/"
+    test_amd.py test_install.py test_gpu_mapping.py test_dimms.py supersensor.gif third_party "$pkg/"
 for arch in x86_64 aarch64; do
     helper="nvidia-gpu-sensors-linux-$arch"
     machine=$(LC_ALL=C readelf -h "native/$helper" | awk -F: '/Machine:/ {print $2}')
