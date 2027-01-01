@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse, glob, itertools, json, os, re, shutil, subprocess, sys, threading, time
 from collections import Counter
+from functools import lru_cache
 from math import ceil
 from pathlib import Path
 
@@ -170,6 +171,21 @@ def _pci_name_uncached(vendor, device, subvendor=None, subdevice=None):
                 continue
             break
     return names.get((vendor, device), "")
+
+
+@lru_cache(maxsize=64)
+def _udev_model(devpath):
+    """udev's hardware database can know newer cards missing from pci.ids."""
+    try:
+        result = subprocess.run(
+            ["udevadm", "info", "--query=property", "--path", devpath],
+            capture_output=True, text=True, errors="replace", timeout=1, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in result.stdout.splitlines():
+        if line.startswith("ID_MODEL_FROM_DATABASE="):
+            return line.split("=", 1)[1].strip()
+    return ""
 
 
 def _pci_display_devices():
@@ -363,7 +379,7 @@ def read_amd_sysfs(busy=None):
         if vendor != VENDOR_AMD or driver not in ("amdgpu", "radeon"):
             continue
         hw = _hwmon_for(devpath)
-        name = _pci_name(vendor, device, subv, subd) or "AMD GPU"
+        name = _pci_name(vendor, device, subv, subd) or _udev_model(devpath) or "AMD GPU"
         g = {
             "index": len(gpus), "vendor": "amd", "name": name, "bus": bus,
             "util": None, "mem_used": None, "mem_total": None,

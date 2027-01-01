@@ -157,6 +157,10 @@ which works on integrated APUs and headless compute hosts as well as discrete ca
 **RX 9700 AI PRO / Radeon AI PRO R9700**, Radeon Pro, Instinct, …). A host with both vendors shows
 both, side by side, with each card tagged by vendor.
 
+SuperSensor looks up the model in `pci.ids`. If that file lacks the card's ID, SuperSensor
+asks `udevadm` for the model at the same PCI address and caches the result. If neither source
+has a name, the card still appears as `AMD GPU` with its available readings.
+
 Temperatures come from the driver's hwmon channels, matched by **label** rather than index so a
 kernel that orders them differently still lines up: `edge` → core temp, `junction` → hot spot,
 `mem` → memory temp. `radeon` exposes only an unlabelled `temp1_input`, which is read as the core

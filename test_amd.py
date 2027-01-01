@@ -160,11 +160,15 @@ def main():
                 fails.append(msg)
 
         print("AMD R9700 (autodetected from sysfs):")
-        amd = m.read_amd_sysfs()
+        with mock.patch.object(m.subprocess, "run", side_effect=FileNotFoundError) as query:
+            amd = m.read_amd_sysfs()
+            check(query.call_count == 1 and query.call_args.args[0][-1].endswith("05:00.0"),
+                  "only the card absent from pci.ids needs a udev lookup")
         check(len(amd) == 2, "the amdgpu and radeon cards, and nothing else (%d)" % len(amd))
         rd = [g for g in amd if g["bus"] == "0000:05:00.0"]
         check(bool(rd), "the radeon card is collected")
         if rd:
+            check(rd[0]["name"] == "AMD GPU", "generic name when udev is unavailable")
             check(rd[0]["temp"] == 73.0,
                   "radeon's unlabelled temp1_input -> temp (%s)" % rd[0]["temp"])
             check(rd[0]["hotspot"] is None and rd[0]["mem_temp"] is None,
@@ -183,6 +187,17 @@ def main():
             check(g["util"] == 87, "gpu_busy_percent -> util")
             check(abs(g["mem_total"] - 32768) < 1, "vram total MiB (%s)" % g["mem_total"])
             check(g["clock"] == 2400.0, "clock MHz (%s)" % g["clock"])
+
+        print("AMD model missing from an older pci.ids:")
+        model = "Navi 48 [Radeon AI PRO R9700]"
+        props = mock.Mock(stdout="DRIVER=amdgpu\nID_MODEL_FROM_DATABASE=" + model + "\n")
+        with mock.patch.object(m, "_pci_name", return_value=""), \
+                mock.patch.object(m.subprocess, "run", return_value=props) as query:
+            for _ in range(2):
+                by_bus = {g["bus"]: g["name"] for g in m.read_amd_sysfs()}
+                check(by_bus["0000:03:00.0"] == model, "model from udev on the correct card")
+            check(query.call_count == 1 and query.call_args.args[0][-1].endswith("03:00.0"),
+                  "udev results are cached across refreshes")
 
         print("NVIDIA sysfs fallback:")
         nv = m.read_nvidia_sysfs()
