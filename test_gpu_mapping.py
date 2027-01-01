@@ -2,7 +2,9 @@
 import json
 import os
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import supersensor as ss
@@ -10,7 +12,14 @@ import supersensor as ss
 
 GPUS = [{"index": 0, "bus": "00000001:F1:00.0", "temp": 55},
         {"index": 1, "bus": "00000000:F1:00.0", "temp": 55},
-        {"index": 2, "bus": "0000:01:00.0", "vendor": "amd"}]
+        {"index": 2, "bus": "0000:03:00.0", "vendor": "amd"}]
+SLOT = """System Slot Information
+    Designation: PCIE3
+    Type: PCI Express x16
+    Current Usage: In Use
+    ID: 3
+    Bus Address: 0000:03:00.1
+"""
 TABLE = """  GPU    Core Temp    Hot Spot    Mem Temp    NVVDD    MSVDD
   2     55.0 C   71.0 C   62.0 C   0.940 V   n/a
   9     55.0 C   83.0 C   52.0 C   0.920 V   n/a
@@ -41,7 +50,8 @@ class MappingTest(unittest.TestCase):
             self.assertEqual(self.read(mapping), {})
         self.assertEqual(self.read(table=TABLE.rsplit("  9 ", 1)[0]), {})
 
-    def test_slots_require_live_uuid_and_address(self):
+    @patch.object(ss, "_firmware_slots", return_value={})
+    def test_slots_require_live_uuid_and_address(self, firmware):
         cards = {"GPU-aaa": {"slot": 1, "pci": "0001:f1:00.0"},
                  "GPU-bbb": {"slot": 3, "pci": "0000:f1:00.0"}}
         def contents(path):
@@ -60,6 +70,41 @@ class MappingTest(unittest.TestCase):
         for data in (None, "bad json", "[]"):
             with patch.object(ss, "_read_text", return_value=data):
                 self.assertEqual(ss.confirmed_slots(GPUS), {})
+
+    def test_firmware_slots_ignore_function_but_keep_domain_and_device(self):
+        self.assertEqual(ss._pcie_slots(SLOT), {"0000:03:00": 3})
+        for invalid in ("Available", "Unknown"):
+            self.assertEqual(ss._pcie_slots(SLOT.replace("In Use", invalid)), {})
+        for other in (SLOT.replace("PCIE3", "PCIE4"), SLOT.replace("03:00", "03:01")):
+            self.assertEqual(ss._pcie_slots(SLOT + "\n" + other), {})
+        self.assertEqual(ss._pcie_slots(SLOT.replace("03:00.1", "ff:1f.7")), {})
+        with patch.object(ss, "_firmware_slots", return_value=ss._pcie_slots(SLOT)), \
+                patch.object(ss, "_read_text", return_value=None):
+            self.assertEqual(ss.confirmed_slots(GPUS), {2: 3})
+            for bus in ("0001:03:00.0", "0000:03:01.0", "03:00.0"):
+                self.assertEqual(ss.confirmed_slots([dict(GPUS[2], bus=bus)]), {})
+        with patch.object(ss, "_firmware_slots", return_value=ss._pcie_slots(SLOT)), \
+                patch.object(ss, "_nvidia_slots", return_value={0: 3, 1: 1}):
+            self.assertEqual(ss.confirmed_slots(GPUS), {1: 1})
+
+    def test_firmware_cache_only_for_current_boot(self):
+        ss._firmware_slots.cache_clear()
+        self.addCleanup(ss._firmware_slots.cache_clear)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ss, "_BOOT_ID", Path(tmp) / "boot"), \
+                patch.object(ss, "_PCIE_MAP", Path(tmp) / "slots"), \
+                patch.object(ss.os, "geteuid", return_value=0) as uid, \
+                patch.object(ss.subprocess, "check_output", return_value=SLOT) as query:
+            ss._BOOT_ID.write_text("first")
+            for _ in range(2):
+                self.assertEqual(ss._firmware_slots(), {"0000:03:00": 3})
+            uid.return_value = 1000
+            ss._firmware_slots.cache_clear()
+            self.assertEqual(ss._firmware_slots(), {"0000:03:00": 3})
+            ss._BOOT_ID.write_text("next")
+            ss._firmware_slots.cache_clear()
+            self.assertEqual(ss._firmware_slots(), {})
+            query.assert_called_once()
 
     def test_colocated_binary_precedes_path_and_respects_override(self):
         with patch.dict(os.environ, {"SUPERSENSOR_GPU_SENSORS": ""}), \

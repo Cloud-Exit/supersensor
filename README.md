@@ -160,6 +160,13 @@ both, side by side, with each card tagged by vendor.
 SuperSensor looks up the model in `pci.ids`. If that file lacks the card's ID, SuperSensor
 asks `udevadm` for the model at the same PCI address and caches the result. If neither source
 has a name, the card still appears as `AMD GPU` with its available readings.
+For names like `Navi 48 [Radeon AI PRO R9700]`, the heading shows `Radeon AI PRO R9700 [amd]`.
+
+**Physical PCIe slots** come from occupied, numbered PCIe entries in the motherboard's
+SMBIOS slot table. SuperSensor matches the PCI domain, bus and device, so firmware can
+identify the card by its HDMI audio function. It hides ambiguous matches. Running
+`sudo supersensor --once` with `dmidecode` installed saves the mapping for unprivileged
+use until reboot in `/run/supersensor-pcie-slots.json`.
 
 Temperatures come from the driver's hwmon channels, matched by **label** rather than index so a
 kernel that orders them differently still lines up: `edge` → core temp, `junction` → hot spot,
@@ -220,7 +227,7 @@ sample. SuperSensor joins Linux minor labels to full PCI addresses, then to
 the NVIDIA display indices. RM device instances and Linux minors can differ.
 Incomplete or conflicting mappings leave the extra readings unavailable.
 
-**Physical PCIe slots** appear in the GPU heading when the optional
+**NVIDIA PCIe slots** appear in the GPU heading when the optional
 `/etc/gpu-watch/cards.json` inventory maps the current driver UUID to a
 matching `pci` address and a unique positive integer `slot`. A moved or
 unconfirmed card has no slot label. Slot numbers come from the inventory.

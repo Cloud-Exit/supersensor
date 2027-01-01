@@ -188,6 +188,13 @@ def _udev_model(devpath):
     return ""
 
 
+def _amd_name(devpath, vendor, device, subv, subd):
+    name = _pci_name(vendor, device, subv, subd) or _udev_model(devpath) or "AMD GPU"
+    # PCI databases often put the model after a chip codename, e.g. Navi 48 [Radeon ...].
+    model = re.search(r"\[((?:Radeon|Instinct)\b[^\[\]]*)\]$", name, re.I)
+    return model[1] if model else name
+
+
 def _pci_display_devices():
     """[(devpath, bus, vendor, device, subvendor, subdevice, driver)] for display-class
     PCI devices.
@@ -379,7 +386,7 @@ def read_amd_sysfs(busy=None):
         if vendor != VENDOR_AMD or driver not in ("amdgpu", "radeon"):
             continue
         hw = _hwmon_for(devpath)
-        name = _pci_name(vendor, device, subv, subd) or _udev_model(devpath) or "AMD GPU"
+        name = _amd_name(devpath, vendor, device, subv, subd)
         g = {
             "index": len(gpus), "vendor": "amd", "name": name, "bus": bus,
             "util": None, "mem_used": None, "mem_total": None,
@@ -708,7 +715,7 @@ def _canon_bus(bus):
     return bus
 
 
-def confirmed_slots(gpus):
+def _nvidia_slots(gpus):
     """Use the optional gpu-watch inventory only while PCI address and UUID agree."""
     try:
         cards = json.loads(_read_text("/etc/gpu-watch/cards.json") or "{}")
@@ -729,7 +736,77 @@ def confirmed_slots(gpus):
         slot = card.get("slot")
         if type(slot) is int and slot > 0 and _canon_bus(card["pci"]) == bus:
             matches[g["index"]] = slot
-    return {i: s for i, s in matches.items() if list(matches.values()).count(s) == 1}
+    return matches
+
+
+def _pcie_slots(report):
+    """Index unambiguous, occupied SMBIOS slots by PCI domain, bus and device."""
+    entries = []
+    for block in report.split("\n\n"):
+        fields = dict(re.findall(r"^[ \t]*([^:\n]+): (.*)$", block, re.M))
+        if fields.get("Current Usage") != "In Use":
+            continue
+        label = re.fullmatch(r"PCI[- ]?E(?:XPRESS)?[ _-]*(?:SLOT[ _-]*)?([1-9]\d*)",
+                             fields.get("Designation", ""), re.I)
+        bus = _canon_bus(fields.get("Bus Address", ""))
+        if label and _PCI_BUS.fullmatch(bus) and not bus.endswith(":ff:1f.7"):
+            # Firmware may identify a card by its HDMI audio function (.1).
+            entries.append((bus.split(".")[0], int(label[1])))
+    devices = Counter(d for d, _ in entries)
+    slots = Counter(s for _, s in entries)
+    return {d: s for d, s in entries if devices[d] == slots[s] == 1}
+
+
+_PCIE_MAP = Path("/run/supersensor-pcie-slots.json")
+
+
+@lru_cache(maxsize=1)
+def _firmware_slots():
+    """Read type 9 once. Share only slot numbers and addresses for this boot."""
+    boot = _read_text(_BOOT_ID)
+    if os.geteuid() != 0:
+        try:
+            saved = json.loads(_read_text(_PCIE_MAP) or "{}")
+        except ValueError:
+            return {}
+        if boot and isinstance(saved, dict) and saved.get("boot") == boot:
+            slots = saved.get("slots")
+            if isinstance(slots, dict) and all(type(s) is int and s > 0 for s in slots.values()):
+                return slots
+        return {}
+    try:
+        report = subprocess.check_output(
+            ["/usr/sbin/dmidecode", "-t", "9"], text=True, errors="replace", timeout=2,
+            stderr=subprocess.DEVNULL, env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    slots = _pcie_slots(report)
+    if boot and slots:
+        import tempfile
+        try:
+            with tempfile.TemporaryDirectory(dir=_PCIE_MAP.parent) as tmp:
+                path = Path(tmp) / _PCIE_MAP.name
+                path.write_text(json.dumps({"boot": boot, "slots": slots}))
+                path.chmod(0o644)
+                path.replace(_PCIE_MAP)
+        except OSError:
+            pass  # A read-only /run still permits a live lookup.
+    return slots
+
+
+def confirmed_slots(gpus):
+    """Keep the NVIDIA UUID check separate from AMD firmware discovery."""
+    matches = _nvidia_slots(gpus)
+    for g in gpus:
+        if g.get("vendor") != "amd":
+            continue
+        bus = _canon_bus(g.get("bus") or "")
+        if _PCI_BUS.fullmatch(bus):
+            slot = _firmware_slots().get(bus.split(".")[0])
+            if slot is not None:
+                matches[g["index"]] = slot
+    counts = Counter(matches.values())
+    return {i: s for i, s in matches.items() if counts[s] == 1}
 
 
 def _driver_map(gpus):

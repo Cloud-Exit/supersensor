@@ -162,7 +162,7 @@ def main():
         print("AMD R9700 (autodetected from sysfs):")
         with mock.patch.object(m.subprocess, "run", side_effect=FileNotFoundError) as query:
             amd = m.read_amd_sysfs()
-            check(query.call_count == 1 and query.call_args.args[0][-1].endswith("05:00.0"),
+            check(query.call_count == 1 and query.call_args[0][0][-1].endswith("05:00.0"),
                   "only the card absent from pci.ids needs a udev lookup")
         check(len(amd) == 2, "the amdgpu and radeon cards, and nothing else (%d)" % len(amd))
         rd = [g for g in amd if g["bus"] == "0000:05:00.0"]
@@ -195,9 +195,16 @@ def main():
                 mock.patch.object(m.subprocess, "run", return_value=props) as query:
             for _ in range(2):
                 by_bus = {g["bus"]: g["name"] for g in m.read_amd_sysfs()}
-                check(by_bus["0000:03:00.0"] == model, "model from udev on the correct card")
-            check(query.call_count == 1 and query.call_args.args[0][-1].endswith("03:00.0"),
+                check(by_bus["0000:03:00.0"] == "Radeon AI PRO R9700",
+                      "model from udev without the chip codename")
+            check(query.call_count == 1 and query.call_args[0][0][-1].endswith("03:00.0"),
                   "udev results are cached across refreshes")
+        with mock.patch.object(m, "_pci_name", return_value=model):
+            check(m._amd_name("", 0x1002, 0x7551, None, None) == "Radeon AI PRO R9700",
+                  "the same model formatting applies to pci.ids")
+        with mock.patch.object(m, "_pci_name", return_value="Sapphire Radeon [OC]"):
+            check(m._amd_name("", 0x1002, 0x7551, None, None) == "Sapphire Radeon [OC]",
+                  "non-model brackets leave a board name intact")
 
         print("NVIDIA sysfs fallback:")
         nv = m.read_nvidia_sysfs()
